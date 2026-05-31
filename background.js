@@ -2,6 +2,7 @@ const DAILY_URL = "https://dailychronicle.cfx.bz/backend/posts";
 const FEJI_CREATE_URL = "https://s.feji.io/app/links/create";
 const FEJI_LIST_URL = "https://s.feji.io/app/links?page=1";
 const STATE_KEY = "dailyFejiState";
+const SCHEDULER_CONFIG_KEY = "dailyFejiSchedulerConfig";
 const DOMAIN_RULE = [
   "headlinebriefs.com",
   "greendailys.com",
@@ -37,8 +38,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 async function runBatch(payload) {
   running = true;
   stopRequested = false;
+  const savedConfig = (await chrome.storage.local.get(SCHEDULER_CONFIG_KEY))[SCHEDULER_CONFIG_KEY] || {};
   const items = payload.items || [];
   const options = payload.options || {};
+  const scheduler = payload.scheduler || savedConfig;
   const results = [];
 
   await setState({ status: "running", message: `Chuẩn bị chạy ${items.length} bài...`, results });
@@ -57,6 +60,7 @@ async function runBatch(payload) {
       dailyLink: "",
       shortLink: "",
       domain: "",
+      cleanupImageUrls: [],
       status: "running",
       error: ""
     };
@@ -69,7 +73,9 @@ async function runBatch(payload) {
         results
       });
 
-      row.dailyLink = await createDailyPost(dailyTab.id, item, options);
+      const dailyResult = await createDailyPost(dailyTab.id, item, options);
+      row.dailyLink = dailyResult.dailyLink;
+      row.cleanupImageUrls = dailyResult.cleanupImageUrls;
       row.domain = domainForNow();
 
       await setState({
@@ -81,6 +87,9 @@ async function runBatch(payload) {
       row.shortLink = await createFejiLink(item, row.dailyLink, row.domain);
       row.status = "done";
 
+      if (scheduler?.enabled && row.schedulerPostId) {
+        await sendCompletedRowToScheduler(row, scheduler, results, i, items.length);
+      }
     } catch (error) {
       row.status = "error";
       row.error = error.message;
@@ -93,8 +102,8 @@ async function runBatch(payload) {
     });
   }
 
-  if (payload.scheduler?.enabled) {
-    const doneRows = results.filter((row) => row.status === "done");
+  if (scheduler?.enabled) {
+    const doneRows = results.filter((row) => row.status === "done" && row.schedulerStatus !== "sent");
     if (doneRows.length > 0) {
       try {
         await setState({
@@ -103,13 +112,25 @@ async function runBatch(payload) {
           results
         });
 
-        const schedulerResult = await sendToScheduler(doneRows, payload.scheduler);
+        const schedulerResult = await sendToScheduler(doneRows, scheduler);
+        const itemResults = Array.isArray(schedulerResult?.results) ? schedulerResult.results : [];
         const updatedPosts = schedulerResult?.posts || [];
 
         doneRows.forEach((row, index) => {
-          const updatedPost = updatedPosts[index];
+          const itemResult = itemResults[index];
+          const updatedPost = itemResult?.post || updatedPosts[index];
+          if (itemResult && itemResult.ok === false) {
+            row.schedulerStatus = "error";
+            row.schedulerError = itemResult.error || "Scheduler did not update this row.";
+            return;
+          }
+          if (!updatedPost) {
+            row.schedulerStatus = "error";
+            row.schedulerError = "Scheduler did not return an updated post for this row.";
+            return;
+          }
           row.schedulerStatus = "sent";
-          row.schedulerPostId = updatedPost?.id || "";
+          row.schedulerPostId = updatedPost?.id || row.schedulerPostId || "";
           row.schedulerDate = updatedPost?.post_date || "";
           row.schedulerTimeSlot = updatedPost?.time_slot || "";
           row.schedulerCaption = updatedPost?.caption || "";
@@ -137,6 +158,42 @@ async function runBatch(payload) {
   running = false;
 }
 
+async function sendCompletedRowToScheduler(row, scheduler, results, index, total) {
+  try {
+    row.schedulerStatus = "sending";
+    await setState({
+      status: "running",
+      message: `[${index + 1}/${total}] Gui Scheduler: ${row.title}`,
+      results
+    });
+
+    const schedulerResult = await sendToScheduler([row], scheduler);
+    const itemResult = Array.isArray(schedulerResult?.results) ? schedulerResult.results[0] : null;
+    const updatedPost = itemResult?.post || schedulerResult?.posts?.[0];
+    if (itemResult && itemResult.ok === false) {
+      throw new Error(itemResult.error || "Scheduler did not update this row.");
+    }
+    if (!updatedPost) {
+      throw new Error(schedulerResult?.errors?.[0] || "Scheduler did not return an updated post for this row.");
+    }
+
+    row.schedulerStatus = "sent";
+    row.schedulerPostId = updatedPost?.id || row.schedulerPostId || "";
+    row.schedulerDate = updatedPost?.post_date || "";
+    row.schedulerTimeSlot = updatedPost?.time_slot || "";
+    row.schedulerCaption = updatedPost?.caption || "";
+  } catch (error) {
+    row.schedulerStatus = "error";
+    row.schedulerError = error.message;
+  }
+
+  await setState({
+    status: "running",
+    message: `[${index + 1}/${total}] Scheduler ${row.schedulerStatus}: ${row.title}`,
+    results
+  });
+}
+
 async function setState(patch) {
   const current = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
   await chrome.storage.local.set({ [STATE_KEY]: { ...current, ...patch } });
@@ -149,12 +206,15 @@ async function sendToScheduler(rows, scheduler) {
   const startDate = String(scheduler.startDate || "");
   const startTimeSlot = String(scheduler.startTimeSlot || "");
   const status = String(scheduler.status || "draft");
+  const hasPostIds = rows.every((row) => String(row.schedulerPostId || "").trim());
 
   if (!schedulerUrl) throw new Error("Thieu Scheduler URL");
   if (!token) throw new Error("Thieu Scheduler import token");
-  if (!pageId) throw new Error("Thieu Scheduler pageId");
-  if (!startDate) throw new Error("Thieu Scheduler startDate");
-  if (!startTimeSlot) throw new Error("Thieu Scheduler startTimeSlot");
+  if (!hasPostIds) {
+    if (!pageId) throw new Error("Thieu Scheduler pageId");
+    if (!startDate) throw new Error("Thieu Scheduler startDate");
+    if (!startTimeSlot) throw new Error("Thieu Scheduler startTimeSlot");
+  }
 
   const response = await fetch(`${schedulerUrl}/api/extension/daily-results`, {
     method: "POST",
@@ -252,7 +312,15 @@ async function execute(tabId, func, args = []) {
 
 async function createDailyPost(tabId, item, options) {
   await navigateTab(tabId, DAILY_URL);
-  return execute(tabId, dailyCreatePostScript, [item, options]);
+  const result = await execute(tabId, dailyCreatePostScript, [item, options]);
+  if (typeof result === "string") {
+    return { dailyLink: result, cleanupImageUrls: [] };
+  }
+
+  return {
+    dailyLink: result?.dailyLink || "",
+    cleanupImageUrls: Array.isArray(result?.cleanupImageUrls) ? result.cleanupImageUrls : []
+  };
 }
 
 async function createFejiLink(item, dailyLink, domain) {
@@ -307,6 +375,111 @@ async function dailyCreatePostScript(item, options) {
     .replaceAll('"', "&quot;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
+  const fileNameFromUrl = (url, fallback = "image.webp") => {
+    try {
+      const pathname = new URL(url).pathname;
+      const name = pathname.split("/").filter(Boolean).pop();
+      return name || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const csrfToken = () =>
+    document.querySelector('meta[name="csrf-token"]')?.getAttribute("content")
+      || document.querySelector('input[name="_token"]')?.value
+      || "";
+  const uploadImageUrlToDaily = async (imageUrl) => {
+    let imageResponse;
+    try {
+      imageResponse = await fetch(imageUrl, { credentials: "omit" });
+    } catch (error) {
+      throw new Error(`Khong tai duoc anh: ${error.message}`);
+    }
+
+    if (!imageResponse.ok) {
+      throw new Error(`Khong tai duoc anh ${imageResponse.status}`);
+    }
+
+    const blob = await imageResponse.blob();
+    const contentType = blob.type || "image/webp";
+    if (!contentType.startsWith("image/")) {
+      throw new Error("URL khong phai file anh");
+    }
+
+    const token = csrfToken();
+    const presignResponse = await fetch("/backend/uploads/presigned-image-url", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        ...(token ? { "X-CSRF-TOKEN": token } : {})
+      },
+      body: JSON.stringify({
+        fileName: fileNameFromUrl(imageUrl),
+        contentType,
+        size: blob.size,
+        auditContext: null
+      })
+    });
+    const presignResult = await presignResponse.json().catch(() => null);
+    if (!presignResponse.ok || !presignResult?.data?.upload?.url || !presignResult?.data?.fileUrl) {
+      throw new Error(presignResult?.message || "Khong lay duoc Daily upload URL");
+    }
+
+    const upload = presignResult.data.upload;
+    const putResponse = await fetch(upload.url, {
+      method: upload.method || "PUT",
+      credentials: "omit",
+      headers: {
+        "Content-Type": contentType
+      },
+      body: blob
+    });
+    if (!putResponse.ok) {
+      throw new Error(`Upload anh Daily that bai ${putResponse.status}`);
+    }
+
+    return presignResult.data.fileUrl;
+  };
+  const replaceDescriptionImagesWithDailyUrls = async (html) => {
+    const uploadedUrls = new Map();
+    const container = document.createElement("div");
+    container.innerHTML = html || "";
+    const images = [...container.querySelectorAll("img[src]")];
+    const remoteImages = images.filter((image) => {
+      const src = image.getAttribute("src") || "";
+      return /^https?:\/\//i.test(src) && !src.includes("blog.igallery.blog/assets/");
+    });
+
+    for (const image of remoteImages) {
+      const src = image.getAttribute("src") || "";
+      if (uploadedUrls.has(src)) {
+        image.setAttribute("src", uploadedUrls.get(src));
+        continue;
+      }
+
+      try {
+        const dailyUrl = await uploadImageUrlToDaily(src);
+        uploadedUrls.set(src, dailyUrl);
+        image.setAttribute("src", dailyUrl);
+      } catch {
+        // Keep the original URL when the page cannot fetch it, usually because of CORS.
+      }
+    }
+
+    return {
+      html: container.innerHTML,
+      uploadedUrls
+    };
+  };
+  const getCleanupImageUrls = () => {
+    const thumbnailUrl = String(item.image || "").trim();
+    return [...uploadedDescriptionImageUrls.keys()].filter((url) =>
+      url && url !== thumbnailUrl && url.includes("/storage/v1/object/public/post-images/")
+    );
+  };
   const buildDescriptionHtml = () => {
     const description = String(item.description || "");
     const placement = options.imagePlacement || (options.prependImageToDescription ? "top" : "none");
@@ -333,13 +506,19 @@ async function dailyCreatePostScript(item, options) {
     paragraphs[insertAfterIndex].insertAdjacentHTML("afterend", imageHtml);
     return container.innerHTML;
   };
-  const descriptionHtml = buildDescriptionHtml();
+  let descriptionHtml = buildDescriptionHtml();
+  let uploadedDescriptionImageUrls = new Map();
   const existingUrls = new Set(
     [...document.querySelectorAll("button.copy-btn[data-url]")].map((button) => button.dataset.url)
   );
 
   try {
-    setValue('input[wire\\:model\\.defer="image"], input.image-url', item.image || "");
+    const uploadResult = await replaceDescriptionImagesWithDailyUrls(descriptionHtml);
+    descriptionHtml = uploadResult.html;
+    uploadedDescriptionImageUrls = uploadResult.uploadedUrls;
+
+    const dailyImageUrl = uploadedDescriptionImageUrls.get(item.image) || item.image || "";
+    setValue('input[wire\\:model\\.defer="image"], input.image-url', dailyImageUrl);
     if (!setValue("#title", item.title)) throw new Error("Không tìm thấy field title Daily");
     setValue("#slug", "");
     setValue("#seo_title", item.title);
@@ -389,13 +568,13 @@ async function dailyCreatePostScript(item, options) {
         const titleText = normalize(row.querySelector("td:nth-child(2)")?.textContent);
         const copy = row.querySelector("button.copy-btn[data-url]");
         if (copy?.dataset.url && !existingUrls.has(copy.dataset.url) && titleText.includes(normalize(item.title))) {
-          return { ok: true, value: copy.dataset.url };
+          return { ok: true, value: { dailyLink: copy.dataset.url, cleanupImageUrls: getCleanupImageUrls() } };
         }
       }
 
       const anyNewCopy = [...document.querySelectorAll("button.copy-btn[data-url]")].find((button) => !existingUrls.has(button.dataset.url));
       if (anyNewCopy?.dataset.url) {
-        return { ok: true, value: anyNewCopy.dataset.url };
+        return { ok: true, value: { dailyLink: anyNewCopy.dataset.url, cleanupImageUrls: getCleanupImageUrls() } };
       }
     }
 
@@ -424,6 +603,12 @@ function fejiFillAndSubmitScript(item, dailyLink, domain) {
   };
   const slugify = (value) => {
     const maxLength = 60;
+    const suffixLength = 6;
+    const suffixChars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const suffix = Array.from({ length: suffixLength }, () =>
+      suffixChars[Math.floor(Math.random() * suffixChars.length)]
+    ).join("");
+    const baseMaxLength = maxLength - suffixLength - 1;
     const slug = String(value || "")
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
@@ -436,11 +621,11 @@ function fejiFillAndSubmitScript(item, dailyLink, domain) {
 
     for (const part of parts) {
       const next = result ? `${result}-${part}` : part;
-      if (next.length > maxLength) break;
+      if (next.length > baseMaxLength) break;
       result = next;
     }
 
-    return result || `link-${Date.now().toString(36)}`;
+    return `${result || "link"}-${suffix}`;
   };
 
   try {

@@ -7,7 +7,7 @@ Chrome extension ho tro tao Daily post, tao Feji short link, va xuat ket qua.
 1. Mo Chrome va vao `chrome://extensions`.
 2. Bat `Developer mode`.
 3. Chon `Load unpacked`.
-4. Chon thu muc `C:\Tool\Extension`.
+4. Chon thu muc `C:\Tool\tools\FB-Scheduler\Extension`.
 
 ## Dung extension
 
@@ -58,6 +58,10 @@ Mapping khi gui sang FB Scheduler:
 - post image -> giu nguyen tren post co san
 - `shortLink` -> thay the adsLink cua post co san
 - `dailyLink` va `domain` -> notes
+
+Neu item co `schedulerPostId` tu Composer, extension se gui item do ve Scheduler ngay sau khi
+tao xong Daily + Feji link. Loi cua mot item se duoc ghi rieng tren item do va khong chan cac
+item tiep theo.
 
 API se tim cac post cua page tu `Start date` + `Start time slot` tro di. Neu slot bat dau
 khong co post thi lay post gan nhat tiep theo. Neu post da co adsLink thi van thay the bang
